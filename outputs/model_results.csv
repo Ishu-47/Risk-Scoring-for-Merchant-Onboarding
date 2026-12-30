@@ -1,0 +1,3 @@
+Model,PR-AUC,ROC-AUC,Recall @ Top 5%,Precision @ Top 5%,Baseline Bad Rate,Auto-Approved (95%) Bad Rate,Bad Caught (TP),Good Dragged to Review (FP)
+Logistic Regression (Baseline),0.4006,0.7023,0.1157,0.5345,0.2309,0.2149,596,519
+LightGBM (Main),0.3903,0.6926,0.1132,0.5229,0.2309,0.2156,583,532
