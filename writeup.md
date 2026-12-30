@@ -1,41 +1,37 @@
-# Risk Scoring
+# Merchant Onboarding Risk Scoring
 
 ## 1. Dataset and Target
-I used an 80,000-row sample (2013 to 2017) from the LendingClub Loan Dataset on Kaggle. It is a decent stand-in for merchant onboarding because you have to decide whether to approve or flag an applicant up front, and you only find out later if they go bad.
+I used an 80,000-row sample (2013 to 2017) from the LendingClub Loan Dataset on Kaggle as a stand-in for merchant onboarding, since both require an upfront approve/flag decision with delayed bad outcomes.
 
-I defined the target as binary: `1` for Charged Off or Default, and `0` for Fully Paid. This gave me 57,460 resolved loans (11,705 bad and 45,755 good, a 20.37% bad rate).
-
-To get clean labels, I dropped 22,540 unresolved loans (21,491 Current, 656 Late 31–120 days, 273 In Grace Period, and 120 Late 16–30 days). The trade-off here is maturity bias: newer loans are much more likely to still be Current, so they get dropped more often. A binary 0/1 target also treats a small default the same as a huge one. If I had real payment data, I would predict expected dollar loss over a fixed window (like 90-day chargebacks) instead.
+I defined the target as binary: `1` for Charged Off or Default, and `0` for Fully Paid, leaving 57,460 resolved loans (11,705 bad and 45,755 good; 20.37% bad rate). I dropped 22,540 unresolved loans (21,491 Current, 656 Late 31–120 days, 273 In Grace Period, 120 Late 16–30 days). The trade-off is maturity bias (newer loans are more likely to still be Current and get dropped) and losing loss severity (a small default counts the same as a large one). With real payment data, I would model expected dollar loss over a fixed window (such as 90-day chargebacks) instead.
 
 ## 2. Data Audit: Missing Values and Leakage
-Missingness is not random in this dataset. For example, `mths_since_last_delinq` is missing for about half the rows simply because those people have never had a late payment. Filling that with a median would hide useful information, so I added a `has_delinq_history` flag and kept missingness indicators in the pipeline.
+Missingness is not random here. For example, `mths_since_last_delinq` is missing for roughly half the rows simply because those applicants have never had a late payment. Median imputation alone would hide that signal, so I added a `has_delinq_history` flag and kept missingness indicators in the pipeline.
 
-Before training anything, I removed four columns that would not exist at onboarding time: `total_pymnt`, `recoveries`, `out_prncp`, and `last_pymnt_amnt`. These only happen after a loan is approved and enters repayment or default. Leaving them in would make the offline score look great while being completely useless in production.
+Before modeling, I dropped four post-approval leakage columns that would not exist at onboarding: `total_pymnt`, `recoveries`, `out_prncp`, and `last_pymnt_amnt`. These only appear after a loan is funded and enters repayment or default; keeping them inflates offline scores while giving zero value in production.
 
-## 3. Model Results (Test Set: 2016 to 2017)
-I split the data by time instead of randomly: 2013 to 2015 for training, and 2016 to 2017 for testing (22,306 apps, 5,151 bad, 23.09% baseline bad rate). I skipped Accuracy because it is misleading on imbalanced data, and skipped F1 because it ignores our fixed 5% manual review limit. Instead, I tracked PR-AUC, Precision and Recall at the top 5%, and the bad rate left inside the auto-approved 95%.
+## 3. Model Results (Out-of-Time Test Set: 2016–2017)
+I used a time-based split (Train: 2013–2015; Test: 2016–2017 with 22,306 apps, 5,151 bad, 23.09% baseline bad rate) rather than a random split. I skipped Accuracy (misleading on imbalanced data) and F1 (ignores the 5% manual review cap), focusing instead on PR-AUC, Precision/Recall at the top 5%, and the bad rate inside the auto-approved 95%.
 
 | Model | PR-AUC | ROC-AUC | Recall @ 5% | Precision @ 5% | Auto-Appr Bad Rate | TP | FP |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Logistic Regression** | **0.4006** | **0.7023** | **11.57%** | **53.45%** | **21.49%** | **596** | **519** |
 | LightGBM (Default) | 0.3903 | 0.6926 | 11.32% | 52.29% | 21.56% | 583 | 532 |
 
-I went with Logistic Regression over default LightGBM. It held up slightly better on the 2016–2017 test set, is faster to run, and is easier to explain to a risk team. Looking at the risk deciles, the bad rate climbs steadily from 5.87% in the lowest-risk decile (D1) to 47.33% in the highest-risk decile (D10).
+I chose Logistic Regression over default LightGBM because it generalized slightly better out-of-time, runs faster, and is easier to explain to risk reviewers. Risk separation is strictly monotonic across deciles, rising roughly 10x from a 4.84% bad rate in D1 to 48.68% in D10.
 
 ## 4. Setting the 5% Threshold
-Cutting at the 95th percentile sends 1,115 applications (5%) to human reviewers and auto-approves 21,191 (95%).
+Cutting at the top 5% (score cutoff `0.7864`) sends 1,115 applications to manual review and auto-approves 21,191 (95%).
 
-- **What we get:** Reviewers work a queue where 53.45% of cases are actually bad (more than double the 23.09% baseline). We catch 596 bad cases and bring the auto-approved bad rate down from 23.09% to 21.49%.
-- **What we give up:** 519 good applicants get delayed by manual review, and 4,555 bad cases still slip into the auto-approved pool. Checking 5% at onboarding is clearly not enough on its own; it has to be paired with limits and post-onboarding monitoring.
-- **Ranking by money instead of count:** When I ranked the exact same 5% queue by Expected Loss (`predicted probability × loan_amnt`) instead of raw probability, the share of total dollar loss caught jumped from 14.11% to 18.56% without adding any extra reviewer workload.
+- **What we get:** Reviewers work a queue with a 53.45% bad rate (more than double the 23.09% baseline), catching 596 bad cases and cutting the auto-approved bad rate from 23.09% to 21.49%.
+- **What we give up:** 519 good applicants face review delays, and 4,555 bad cases still enter the auto-approved pool. A 5% onboarding queue is not enough on its own and has to be paired with limits and post-onboarding monitoring.
+- **Expected Loss ranking:** Ranking the exact same 5% queue by Expected Loss (`predicted probability × loan_amnt`) instead of raw probability lifts total dollar loss caught from 15.63% to 18.96% (+21.3% relative lift) with no extra reviewer headcount.
 
 ## 5. Testing a Hand-Written Rule
-I tested a simple rule a risk team might write: flag anything with `dti > 30` or `int_rate > 20%`.
-
-This rule flags 18.84% of all applications, which is nearly four times our 5% review capacity. Its precision is 36.55% (well below the model's 53.45%). Even though it catches 1,032 extra bad cases outside the model's top 5%, it also drags 2,188 extra good applicants into review. I would tell the team to drop this as a standalone queue rule, keep `dti` and `int_rate` inside the model, and only use hard rules for clear policy bans or sudden fraud spikes.
+I tested a simple rule: flag anything with `dti > 30` or `int_rate > 20%`. It flags 18.84% of all applications (nearly 4x our 5% review capacity) at 36.55% precision (vs. 53.45% for Logistic Regression). While it catches 992 extra bad cases outside the model's top 5%, it drags 2,186 extra good applicants into review. I would tell the risk team to drop it as a standalone queue rule, keep both fields as model features, and reserve hard rules for clear policy bans or sudden fraud spikes.
 
 ## 6. What I Don't Trust
-- **Selection bias:** This dataset only has loans that were already approved. We never see what would have happened to rejected applicants.
-- **Proxy mismatch:** Loan default is usually slow financial trouble. Merchant payment fraud is often deliberate (fake stores, mule accounts, quick bust-outs) and happens much faster.
-- **Drift over time:** The bad rate climbed from 20.37% overall to 23.09% in the 2016–2017 test set. In production, we would need to watch input and score drift closely instead of waiting weeks for chargebacks to show up.
-- **All bads treated equally:** A binary label ignores how much money is at stake and does not account for middle-ground actions like capping daily volume or holding settlements for a few extra days.
+- **Selection bias:** The dataset only includes approved loans; we have no outcome data on rejected applicants.
+- **Proxy mismatch:** Loan default is usually gradual financial trouble, while merchant fraud is often deliberate (fake stores, mule accounts, quick bust-outs).
+- **Drift over time:** The bad rate rose from 20.37% overall to 23.09% in 2016–2017. In production, we need input and score drift alerts rather than waiting weeks for chargebacks to land.
+- **Binary labels:** Treating all bads equally ignores exposure size and intermediate levers like daily volume caps or delayed settlements.
